@@ -171,6 +171,35 @@ function check(name, cond) {
   check('page: "Suggested reels" block with nested label hidden', !d.sugBlock2);
   check('page: "Instagram Cleaner is on" message shown', d.status);
 
+  const scrolled = await page.evaluate(
+    () =>
+      new Promise((resolve) => {
+        // More posts arrive as you scroll, including a stranger's post and an ad whose label
+        // Instagram fills in a moment later.
+        const feed = document.getElementById('feed');
+        feed.insertAdjacentHTML('beforeend',
+          '<div class="row"><article id="lateStranger"><header><a href="/u20/">u20</a><time>1h</time><button>Follow</button></header><img src="x.jpg"></article></div>' +
+          '<div class="row"><article id="lateFriend"><header><a href="/u21/">u21</a><time>1h</time></header><img src="x.jpg"></article></div>' +
+          '<div class="row"><article id="lateAd"><header><a href="/b/">b</a><time>1h</time><span id="lateLabel"></span></header><img src="x.jpg"></article></div>');
+        setTimeout(() => (document.getElementById('lateLabel').firstChild || document.getElementById('lateLabel').appendChild(document.createTextNode(''))).nodeValue = 'Sponsored', 50);
+        setTimeout(() => {
+          const hid = (id) => !!document.getElementById(id).closest('[data-igc-hidden]');
+          resolve({ stranger: hid('lateStranger'), friend: hid('lateFriend'), ad: hid('lateAd') });
+        }, 800);
+      })
+  );
+  check('scrolling: newly loaded posts from accounts you don\'t follow are hidden', scrolled.stranger);
+  check('scrolling: newly loaded posts from people you follow stay', !scrolled.friend);
+  check('scrolling: an ad whose "Sponsored" label appears a moment later is hidden', scrolled.ad);
+
+  const relaySafe = await page.evaluate(() => {
+    const obj = { data: { node: { suggested_users: { users: [] }, clips_netego: null, media: null } }, edges: [{ node: { suggested_users: { users: [] } } }, { node: { media: { code: 'x', user: { pk: '1', friendship_status: { following: true } } } } }] };
+    window.__igCleaner.prune(obj);
+    return { kept: 'suggested_users' in obj.data.node && 'clips_netego' in obj.data.node, edges: obj.edges.length };
+  });
+  check("data: fields Instagram expects are never deleted (prevents the feed resetting/going blank)", relaySafe.kept);
+  check('data: suggestion entries are still removed from feed lists', relaySafe.edges === 1);
+
   const safety = await page.evaluate(
     () =>
       new Promise((resolve) => {

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Ad & Shorts Blocker (iPhone Safari)
 // @namespace    ad-blocker
-// @version      1.3.0
+// @version      1.4.0
 // @description  Removes ads and Shorts on YouTube in Safari for iPhone, plus background play, picture-in-picture, sponsor skipping, auto-HD and remembered speed.
 // @match        *://m.youtube.com/*
 // @match        *://www.youtube.com/*
@@ -38,6 +38,13 @@
   const REMEMBER_SPEED = true;
   // true  = never get paused by "Video paused. Continue watching?"
   const NO_STILL_WATCHING = true;
+  // true  = remove community posts ("Latest YouTube posts") from the home page.
+  const HIDE_HOME_POSTS = true;
+  // true  = remove the category buttons (All, Music, Gaming, ...) at the top of the home page.
+  const HIDE_HOME_CHIPS = true;
+  // true  = remove recommended-video pop-ups on and under the player (end-screen cards,
+  //         "next video" previews, suggestion carousels) so they don't cover the controls.
+  const HIDE_PLAYER_SUGGESTIONS = true;
   // ====================
 
   // ---------------------------------------------------------------------------
@@ -185,13 +192,44 @@
     return false;
   }
 
+  // Community posts ("Latest YouTube posts") in YouTube's data.
+  const POST_RENDERERS = new Set([
+    'backstagePostThreadRenderer',
+    'backstagePostRenderer',
+    'postRenderer',
+    'sharedPostRenderer',
+    'postThreadRenderer',
+    'postViewModel',
+  ]);
+
+  function hasKeyInside(obj, keys, depth) {
+    if (!obj || typeof obj !== 'object' || depth > 8) return false;
+    for (const k in obj) {
+      if (keys.has(k)) return true;
+      if (hasKeyInside(obj[k], keys, depth + 1)) return true;
+    }
+    return false;
+  }
+
+  const onHomePage = () => location.pathname === '/' || location.pathname === '';
+
+  function isHomePostItem(item) {
+    if (!HIDE_HOME_POSTS || !item || typeof item !== 'object' || !onHomePage()) return false;
+    for (const k in item) {
+      if (POST_RENDERERS.has(k)) return true;
+      const v = item[k];
+      if ((k === 'richSectionRenderer' || k === 'richItemRenderer' || k === 'richShelfRenderer') && hasKeyInside(v, POST_RENDERERS, 0)) return true;
+    }
+    return false;
+  }
+
   let removedCount = 0;
 
   function prune(obj, depth) {
     if (!obj || typeof obj !== 'object' || depth > 60) return obj;
     if (Array.isArray(obj)) {
       for (let i = obj.length - 1; i >= 0; i--) {
-        if (isAdItem(obj[i]) || isShortsItem(obj[i])) {
+        if (isAdItem(obj[i]) || isShortsItem(obj[i]) || isHomePostItem(obj[i])) {
           obj.splice(i, 1);
           removedCount++;
         } else {
@@ -245,7 +283,7 @@
 
   // 1b. JSON.parse — catches data YouTube parses from strings (incl. embedded player config).
   const origParse = JSON.parse;
-  const AD_HINT = /adPlacements|adSlots|playerAds|adSlotRenderer|promoted|enforcementMessage|AdRenderer|PromoRenderer|statementBanner|searchPyv|reelShelf|reelItem|shortsLockup|FEshorts|reelWatchEndpoint/;
+  const AD_HINT = /PostRenderer|postViewModel|PostThreadRenderer|adPlacements|adSlots|playerAds|adSlotRenderer|promoted|enforcementMessage|AdRenderer|PromoRenderer|statementBanner|searchPyv|reelShelf|reelItem|shortsLockup|FEshorts|reelWatchEndpoint/;
   JSON.parse = function (text, reviver) {
     const result = origParse.call(this, text, reviver);
     if (typeof text === 'string' && text.length > 50 && AD_HINT.test(text)) safePrune(result);
@@ -335,10 +373,106 @@
     'button[id^="skip-button"]',
   ].join(',');
 
+  // ---------------------------------------------------------------------------
+  // Home page posts & category buttons, and recommendation pop-ups on the player.
+  // ---------------------------------------------------------------------------
+
+  const POST_SHELF_TITLE = /^(latest( youtube)? posts|posts|community posts|latest from your subscriptions' communities)$/i;
+
+  function markPage() {
+    const root = document.documentElement;
+    if (!root) return;
+    root.classList.toggle('ytab-home', onHomePage());
+    root.classList.toggle('ytab-watch', location.pathname === '/watch');
+  }
+
+  function hideHomeExtras() {
+    if (!HIDE_HOME_POSTS || !onHomePage() || !document.body) return;
+    // Shelves titled "Latest YouTube posts" etc., whatever element YouTube uses for them.
+    document
+      .querySelectorAll('ytm-rich-section-renderer, ytd-rich-section-renderer, ytm-shelf-renderer, ytm-rich-shelf-renderer, ytd-rich-shelf-renderer')
+      .forEach((sec) => {
+        if (sec.hasAttribute('data-ytab-overlay')) return;
+        const title = sec.querySelector('h2, h3, .rich-shelf-title, #title, [role="heading"]');
+        if (title && POST_SHELF_TITLE.test((title.textContent || '').trim())) sec.setAttribute('data-ytab-overlay', '');
+      });
+  }
+
+  // Player controls that must never be hidden.
+  const PROTECTED =
+    'video, .ytp-chrome-bottom, .ytp-chrome-controls, .ytp-progress-bar, .ytp-fullscreen-button, ' +
+    'button[aria-label*="ull screen" i], button[aria-label*="ullscreen" i], .fullscreen-icon, ' +
+    'ytm-progress-bar, .ytm-progress-bar, .player-controls-bottom, .player-controls-content, ' +
+    '.ytp-play-button, #ytab-pip';
+
+  function otherVideoId(el, current) {
+    let id = null;
+    if (el.tagName === 'IMG') {
+      const m = (el.getAttribute('src') || '').match(/\/vi(?:_webp)?\/([\w-]{11})\//);
+      id = m && m[1];
+    } else {
+      const m = (el.getAttribute('href') || '').match(/[?&]v=([\w-]{11})/);
+      id = m && m[1];
+    }
+    return id && id !== current ? id : null;
+  }
+
+  let lastOverlaySweep = 0;
+
+  function hidePlayerSuggestions(player) {
+    if (!HIDE_PLAYER_SUGGESTIONS || location.pathname !== '/watch' || !player) return;
+    const now = Date.now();
+    if (now - lastOverlaySweep < 400) return;
+    lastOverlaySweep = now;
+    const current = currentVideoId();
+    const vh = window.innerHeight || 800;
+    const vw = window.innerWidth || 400;
+    const pr = player.getBoundingClientRect();
+    const items = document.querySelectorAll('a[href*="/watch"], img[src*="ytimg.com/vi"]');
+
+    for (const el of items) {
+      if (el.closest('[data-ytab-overlay]') || !otherVideoId(el, current)) continue;
+      const start = el.tagName === 'IMG' ? el.closest('a') || el : el;
+
+      // 1) Inside the player: end-screen cards, "next video" preview, pause-screen suggestions.
+      if (player.contains(start)) {
+        let cur = start;
+        while (cur.parentElement && cur.parentElement !== player && !cur.parentElement.querySelector(PROTECTED)) cur = cur.parentElement;
+        if (!cur.querySelector(PROTECTED) && !cur.matches(PROTECTED)) cur.setAttribute('data-ytab-overlay', '');
+        continue;
+      }
+
+      // 2) Outside the player: a floating carousel of other videos sitting over the page
+      //    just under the player. Normal related-video lists aren't floating, so they stay.
+      let floating = null;
+      for (let cur = start.parentElement, i = 0; cur && cur !== document.body && i < 14; cur = cur.parentElement, i++) {
+        if (cur.contains(player) || cur.querySelector(PROTECTED)) break;
+        const pos = getComputedStyle(cur).position;
+        if (pos === 'absolute' || pos === 'fixed') {
+          const r = cur.getBoundingClientRect();
+          if (r.height > vh * 0.6) break;
+          floating = cur; // keep climbing: we want the outermost floating box
+        }
+      }
+      if (!floating) continue;
+      const r = floating.getBoundingClientRect();
+      const ids = new Set();
+      floating.querySelectorAll('a[href*="/watch"], img[src*="ytimg.com/vi"]').forEach((x) => {
+        const id = otherVideoId(x, current);
+        if (id) ids.add(id);
+      });
+      const nearPlayer = r.top < pr.bottom + 250 && r.bottom > pr.top;
+      if (ids.size >= 2 && nearPlayer && r.width >= vw * 0.5) floating.setAttribute('data-ytab-overlay', '');
+    }
+  }
+
   function handleAd() {
     redirectShorts();
     removeAppBanner();
     hideOpenAppButtons();
+    markPage();
+    hideHomeExtras();
+    hidePlayerSuggestions(document.querySelector('.html5-video-player, #movie_player'));
     const player = document.querySelector('.html5-video-player, #movie_player');
     if (!player) return;
     const adPlaying = player.classList.contains('ad-showing') || player.classList.contains('ad-interrupting');
@@ -403,6 +537,38 @@
     { display: none !important; }
   `;
 
+  const HOME_CSS = `
+    ${HIDE_HOME_POSTS ? `
+    html.ytab-home ytm-backstage-post-thread-renderer, html.ytab-home ytm-backstage-post-renderer,
+    html.ytab-home ytm-post-renderer, html.ytab-home ytm-shared-post-renderer,
+    html.ytab-home ytm-rich-section-renderer:has(ytm-backstage-post-thread-renderer),
+    html.ytab-home ytm-rich-section-renderer:has(ytm-post-renderer),
+    html.ytab-home ytm-rich-section-renderer:has(ytm-backstage-post-renderer),
+    html.ytab-home ytm-rich-item-renderer:has(ytm-backstage-post-thread-renderer),
+    html.ytab-home ytm-rich-item-renderer:has(ytm-post-renderer),
+    html.ytab-home ytd-rich-section-renderer:has(ytd-post-renderer),
+    html.ytab-home ytd-rich-section-renderer:has(ytd-backstage-post-thread-renderer),
+    html.ytab-home ytd-rich-item-renderer:has(ytd-post-renderer),
+    html.ytab-home ytd-backstage-post-thread-renderer, html.ytab-home ytd-post-renderer
+    { display: none !important; }` : ''}
+    ${HIDE_HOME_CHIPS ? `
+    html.ytab-home ytm-feed-filter-chip-bar-renderer, html.ytab-home ytm-chip-cloud-renderer,
+    html.ytab-home .rich-grid-sticky-header, html.ytab-home ytm-rich-grid-renderer > .chip-bar,
+    html.ytab-home ytd-feed-filter-chip-bar-renderer, html.ytab-home #chips-wrapper,
+    html.ytab-home ytd-rich-grid-renderer #header:has(ytd-feed-filter-chip-bar-renderer),
+    html.ytab-home chip-bar-view-model, html.ytab-home yt-chip-cloud-renderer
+    { display: none !important; }` : ''}
+    ${HIDE_PLAYER_SUGGESTIONS ? `
+    .ytp-ce-element, .ytp-ce-video, .ytp-ce-playlist, .ytp-ce-channel, .ytp-ce-website,
+    .ytp-endscreen-content, .html5-endscreen, .ytp-videowall-still, .ytp-pause-overlay,
+    .ytp-pause-overlay-container, .ytp-suggestion-set, .ytp-autonav-endscreen,
+    .ytp-autonav-endscreen-countdown-overlay, .ytp-upnext, .ytp-cards-teaser, .ytp-cards-button,
+    .ytp-featured-product, .ytp-suggested-action, .ytp-suggested-action-badge,
+    .ytm-autonav-bar, ytm-autonav-endscreen-renderer, .ytm-autonav-endscreen,
+    ytm-player-endscreen-renderer, .ytm-player-endscreen, .ytp-paid-content-overlay,
+    [data-ytab-overlay] { display: none !important; }` : ''}
+  `;
+
   const SHORTS_CSS = `
     ytm-reel-shelf-renderer, ytm-shorts-lockup-view-model, ytm-shorts-lockup-view-model-v2,
     ytm-rich-section-renderer:has(ytm-shorts-lockup-view-model), ytm-rich-section-renderer:has(ytm-shorts-lockup-view-model-v2),
@@ -463,7 +629,7 @@
     if (document.getElementById('ytab-style')) return;
     const style = document.createElement('style');
     style.id = 'ytab-style';
-    style.textContent = CSS + (HIDE_SHORTS ? SHORTS_CSS : '') + (HIDE_OPEN_APP ? OPEN_APP_CSS : '') + QOL_CSS;
+    style.textContent = CSS + HOME_CSS + (HIDE_SHORTS ? SHORTS_CSS : '') + (HIDE_OPEN_APP ? OPEN_APP_CSS : '') + QOL_CSS;
     (document.head || document.documentElement).appendChild(style);
   }
 

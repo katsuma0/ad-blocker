@@ -60,6 +60,9 @@ All on by default. Each has its own switch near the top of the script (set it to
 | **Always HD** | Picks the best quality up to 1080p automatically. Mobile YouTube often starts blurry. Set it to `'highest'` for 4K, or `'hd720'` to save data. | `MAX_QUALITY` |
 | **Remember speed** | Change the speed once (for example 1.5x) and every video after that plays at that speed. | `REMEMBER_SPEED` |
 | **No "Continue watching?"** | YouTube won't pause long videos or playlists to ask if you're still there. | `NO_STILL_WATCHING` |
+| **No posts on Home** | Community posts and the "Latest YouTube posts" shelf are removed from the home page. Channel Posts tabs still work. | `HIDE_HOME_POSTS` |
+| **No category buttons** | The All / Music / Gaming / … row at the top of the home page is gone. Filters on search results stay. | `HIDE_HOME_CHIPS` |
+| **No pop-ups on the video** | Recommended-video pop-ups on and just under the player are removed: the "next video" card in the corner that covers the full-screen button, end-screen cards, pause-screen suggestions, and floating suggestion carousels. The player controls and the normal related-videos list below stay. | `HIDE_PLAYER_SUGGESTIONS` |
 
 **SponsorBlock privacy:** the script never sends which video you're watching. It sends only the first 4 characters of a hash of the video ID, gets back the segments for every video sharing that prefix, and picks out yours on your phone.
 
@@ -158,7 +161,10 @@ The on-screen rules look for Instagram's English labels ("Follow", "Sponsored", 
 ### Testing
 ```bash
 node test/instagram.test.js
+node test/instagram.perf.js        # scrolling smoothness, with the script
+node test/instagram.perf.js none   # ...and without it, for comparison
 ```
+The speed test loads a long fake feed and keeps adding posts while scrolling, with the CPU slowed to roughly phone speed. It reports frames per second and the longest freeze. With the script, both should stay close to the no-script numbers.
 This runs the script against a fake instagram.com and checks:
 - feed data: people you follow, strangers, your own posts, ads, suggestions, unknown follow status, `for (;;);` responses and embedded page data
 - the home-feed page
