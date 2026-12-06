@@ -98,6 +98,27 @@ const SPONSOR_LIST = [
 ];
 let sponsorRequestPath = null;
 
+const HOME_PAGE = `<!doctype html><html><head><meta name="viewport" content="width=device-width"></head><body>
+<ytm-feed-filter-chip-bar-renderer id="chips"><button>All</button><button>Music</button><button>Gaming</button></ytm-feed-filter-chip-bar-renderer>
+<ytm-rich-grid-renderer>
+  <ytm-rich-item-renderer id="homeVideo"><a href="/watch?v=homeVideo01">a video</a></ytm-rich-item-renderer>
+  <ytm-rich-section-renderer id="postShelf"><ytm-rich-shelf-renderer><h2>Latest YouTube posts</h2>
+    <ytm-backstage-post-thread-renderer>post</ytm-backstage-post-thread-renderer></ytm-rich-shelf-renderer></ytm-rich-section-renderer>
+  <ytm-rich-section-renderer id="postShelfNewTag"><div><h2><span>Latest YouTube posts</span></h2><div>new post layout</div></div></ytm-rich-section-renderer>
+  <ytm-rich-item-renderer id="singlePost"><ytm-post-renderer>a post</ytm-post-renderer></ytm-rich-item-renderer>
+  <ytm-rich-section-renderer id="otherShelf"><h2>Trending</h2><a href="/watch?v=homeVideo02">v</a></ytm-rich-section-renderer>
+</ytm-rich-grid-renderer></body></html>`;
+
+const HOME_BROWSE = {
+  contents: { richGridRenderer: { contents: [
+    { richItemRenderer: { content: { videoRenderer: { videoId: 'keep1' } } } },
+    { richSectionRenderer: { content: { richShelfRenderer: { title: 'Latest YouTube posts', contents: [
+      { richItemRenderer: { content: { backstagePostThreadRenderer: { post: {} } } } }] } } } },
+    { richItemRenderer: { content: { postRenderer: { postId: 'p1' } } } },
+    { richItemRenderer: { content: { videoRenderer: { videoId: 'keep2' } } } },
+  ] } },
+};
+
 let failures = 0;
 function check(name, cond) {
   console.log(`${cond ? 'PASS' : 'FAIL'}  ${name}`);
@@ -111,6 +132,10 @@ function check(name, cond) {
     const u = route.request().url();
     if (u.includes('/youtubei/v1/player'))
       return route.fulfill({ contentType: 'application/json', body: JSON.stringify(PLAYER_API) });
+    if (u.includes('/youtubei/v1/browse'))
+      return route.fulfill({ contentType: 'application/json', body: JSON.stringify(HOME_BROWSE) });
+    if (new URL(u).pathname === '/' || new URL(u).pathname === '/results')
+      return route.fulfill({ contentType: 'text/html', body: HOME_PAGE });
     if (u.includes('/youtubei/v1/search'))
       return route.fulfill({ contentType: 'application/json', body: JSON.stringify(SEARCH_API) });
     if (u.includes('/youtubei/v1/next'))
@@ -126,6 +151,7 @@ function check(name, cond) {
     });
   });
   // Same as Userscripts' @run-at document-start + @inject-into page
+  await ctx.route('https://i.ytimg.com/**', (route) => route.fulfill({ contentType: 'image/gif', body: '' }));
   await ctx.addInitScript(SCRIPT);
   const page = await ctx.newPage();
   await page.goto('https://m.youtube.com/watch?v=' + VID);
@@ -300,6 +326,52 @@ function check(name, cond) {
   );
   check('after ad: sound and speed restored', after.muted === false && after.rate === 1);
 
+  // ---- Recommendation pop-ups on the player ----
+  const ov = await page.evaluate(
+    () =>
+      new Promise((resolve) => {
+        const p = document.getElementById('movie_player');
+        p.style.cssText = 'position:relative;display:block;width:390px;height:220px;';
+        // Player controls with the full-screen button, and an end-screen card next to it
+        p.insertAdjacentHTML('beforeend', `
+          <div class="player-controls-bottom" style="position:absolute;bottom:0;left:0;right:0;height:40px">
+            <button class="fullscreen-icon" aria-label="Enter full screen">[ ]</button>
+            <div id="cornerCard" style="position:absolute;right:4px;bottom:44px;width:120px;height:68px">
+              <a href="/watch?v=NextVideo99"><img src="https://i.ytimg.com/vi/NextVideo99/hqdefault.jpg"></a></div>
+          </div>
+          <div id="unknownPlayerOverlay" class="brand-new-thing"><a href="/watch?v=OtherVid111">x</a></div>
+          <a id="titleLink" href="/watch?v=Xk9yZ3pQ2wE">This video's title</a>`);
+        const pr = p.getBoundingClientRect();
+        // Floating carousel of suggestions over the page, just under the player
+        document.body.insertAdjacentHTML('beforeend', `
+          <div id="floatingCarousel" style="position:absolute;left:0;top:${pr.bottom + window.scrollY + 10}px;width:390px;height:180px">
+            <div><a href="/watch?v=CarouselAAA"><img src="https://i.ytimg.com/vi/CarouselAAA/hq.jpg"></a>
+                 <a href="/watch?v=CarouselBBB"><img src="https://i.ytimg.com/vi/CarouselBBB/hq.jpg"></a></div></div>
+          <div id="comments" style="height:60px">Comments 140</div>
+          <div id="relatedList">
+            <div class="item" style="position:relative"><a href="/watch?v=Related0001"><img style="position:absolute" src="https://i.ytimg.com/vi/Related0001/hq.jpg"></a></div>
+            <div class="item" style="position:relative"><a href="/watch?v=Related0002"><img style="position:absolute" src="https://i.ytimg.com/vi/Related0002/hq.jpg"></a></div>
+          </div>`);
+        setTimeout(() => {
+          const vis = (id) => { const e = document.getElementById(id); return getComputedStyle(e).display !== 'none' && !e.closest('[data-ytab-overlay]'); };
+          resolve({
+            corner: vis('cornerCard'), unknown: vis('unknownPlayerOverlay'), carousel: vis('floatingCarousel'),
+            fullscreen: getComputedStyle(document.querySelector('.fullscreen-icon')).display !== 'none' && !document.querySelector('.fullscreen-icon').closest('[data-ytab-overlay]'),
+            controls: vis('movie_player') && !document.querySelector('.player-controls-bottom').closest('[data-ytab-overlay]'),
+            video: !document.querySelector('#movie_player video').closest('[data-ytab-overlay]'),
+            title: vis('titleLink'), comments: vis('comments'), related: vis('relatedList') &&
+              [...document.querySelectorAll('#relatedList .item')].every((i) => !i.closest('[data-ytab-overlay]')),
+          });
+        }, 1200);
+      })
+  );
+  check('player: "next video" card that covered the full-screen button removed', !ov.corner);
+  check('player: unrecognized suggestion overlay inside the player removed', !ov.unknown);
+  check('page: floating suggestion carousel under the player removed', !ov.carousel);
+  check('player: full-screen button, controls and video untouched', ov.fullscreen && ov.controls && ov.video);
+  check("player: this video's own title kept", ov.title);
+  check('page: comments and the normal related-videos list kept', ov.comments && ov.related);
+
   // ---- Remember speed ----
   await page.waitForTimeout(Math.max(0, loadedAt + 4500 - Date.now())); // let the new-video settle window pass
   const speed1 = await page.evaluate(
@@ -337,6 +409,31 @@ function check(name, cond) {
   await page.goto('https://m.youtube.com/shorts/dQw4w9WgXcQ');
   await page.waitForURL(/watch\?v=/, { timeout: 5000 }).catch(() => {});
   check('Shorts link opens as a normal video (/watch?v=…)', page.url() === 'https://m.youtube.com/watch?v=dQw4w9WgXcQ');
+
+  // ---- Home page: posts and category buttons ----
+  await page.goto('https://m.youtube.com/');
+  await page.waitForTimeout(800);
+  const hp = await page.evaluate(async () => {
+    const vis = (id) => { const e = document.getElementById(id); return getComputedStyle(e).display !== 'none' && !e.closest('[data-ytab-overlay]'); };
+    const data = await (await fetch('/youtubei/v1/browse', { method: 'POST' })).json();
+    return {
+      chips: vis('chips'), postShelf: vis('postShelf'), postShelfNewTag: vis('postShelfNewTag'), singlePost: vis('singlePost'),
+      video: vis('homeVideo'), other: vis('otherShelf'),
+      data: JSON.stringify(data),
+    };
+  });
+  check('home: category buttons (All / Music / Gaming) removed', !hp.chips);
+  check('home: "Latest YouTube posts" shelf removed', !hp.postShelf && !hp.postShelfNewTag);
+  check('home: single community post removed', !hp.singlePost);
+  check('home: videos and other shelves kept', hp.video && hp.other);
+  check("home data: posts removed from YouTube's feed data, videos kept",
+    !/backstagePost|postRenderer/.test(hp.data) && hp.data.includes('keep1') && hp.data.includes('keep2'));
+
+  await page.goto('https://m.youtube.com/results?search_query=cats');
+  await page.waitForTimeout(500);
+  check('search page: filter buttons NOT removed (only the home page)', await page.evaluate(() => getComputedStyle(document.getElementById('chips')).display !== 'none'));
+  const chanData = await page.evaluate(async () => JSON.stringify(await (await fetch('/youtubei/v1/browse', { method: 'POST' })).json()));
+  check("other pages: posts kept (e.g. a channel's Posts tab)", /backstagePost/.test(chanData));
 
   await browser.close();
   console.log(failures ? `\n${failures} FAILED` : '\nAll tests passed');
