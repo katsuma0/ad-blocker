@@ -161,7 +161,10 @@ The on-screen rules look for Instagram's English labels ("Follow", "Sponsored", 
 ### Testing
 ```bash
 node test/instagram.test.js
+node test/instagram.perf.js        # scrolling smoothness, with the script
+node test/instagram.perf.js none   # ...and without it, for comparison
 ```
+The speed test loads a long fake feed and keeps adding posts while scrolling, with the CPU slowed to roughly phone speed. It reports frames per second and the longest freeze. With the script, both should stay close to the no-script numbers.
 This runs the script against a fake instagram.com and checks:
 - feed data: people you follow, strangers, your own posts, ads, suggestions, unknown follow status, `for (;;);` responses and embedded page data
 - the home-feed page

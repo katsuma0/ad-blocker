@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Instagram Cleaner (iPhone Safari)
 // @namespace    ad-blocker
-// @version      1.2.0
+// @version      1.3.0
 // @description  Instagram in Safari with only accounts you follow: no Reels feed, no suggested posts, no ads, no Explore grid. Reels still work from search, people you follow, and DMs.
 // @match        *://www.instagram.com/*
 // @match        *://instagram.com/*
@@ -111,15 +111,11 @@
       }
       return obj;
     }
-    for (const k of Object.keys(obj)) {
+    // Only whole entries are removed from lists. Fields inside objects are never deleted:
+    // Instagram's app expects them, and a missing one makes it throw away and rebuild the feed.
+    for (const k in obj) {
       const v = obj[k];
-      if (!v || typeof v !== 'object') continue;
-      if (HIDE_SUGGESTIONS && SUGGESTION_KEY.test(k)) {
-        delete obj[k];
-        removed++;
-        continue;
-      }
-      prune(v, home, depth + 1);
+      if (v && typeof v === 'object') prune(v, home, depth + 1);
     }
     return obj;
   }
@@ -159,6 +155,8 @@
     return changed ? prefix + out.join('\n') : text;
   }
 
+  // Only responses that carry feed lists are worth cleaning.
+  const FEED_HINT = /feed|timeline|edges|items|explore|clips|netego|suggested/;
   const HINT = /friendship_status|netego|suggested|ad_id|ad_action|explore_story|product_type|"injected"/;
   const API_RE = /\/(api\/graphql|graphql\/query|api\/v1\/)/;
 
@@ -166,7 +164,7 @@
   const origParse = JSON.parse;
   JSON.parse = function (text, reviver) {
     const result = origParse.call(this, text, reviver);
-    if (typeof text === 'string' && text.length > 200 && HINT.test(text)) safePrune(result);
+    if (typeof text === 'string' && text.length > 200 && FEED_HINT.test(text) && HINT.test(text)) safePrune(result);
     return result;
   };
 
@@ -194,6 +192,7 @@
   }
 
   // XMLHttpRequest
+  const cleanedObjects = new WeakSet();
   const XHR = window.XMLHttpRequest;
   if (XHR) {
     const origOpen = XHR.prototype.open;
@@ -215,7 +214,13 @@
               if (this.__igcCache === undefined) this.__igcCache = HINT.test(v) ? cleanText(v) : v;
               return this.__igcCache;
             }
-            if (v && typeof v === 'object' && !(v instanceof ArrayBuffer) && !(v instanceof Blob)) return safePrune(v);
+            if (v && typeof v === 'object' && !(v instanceof ArrayBuffer) && !(v instanceof Blob)) {
+              if (!cleanedObjects.has(v)) {
+                cleanedObjects.add(v);
+                safePrune(v);
+              }
+              return v;
+            }
           } catch (e) {}
           return v;
         },
@@ -280,10 +285,16 @@
     (document.head || document.documentElement).appendChild(style);
   }
 
-  // Text as it appears on screen. innerText skips hidden decoy letters, so a label split up
-  // like "Sp<hidden>x</hidden>onsored" still reads "Sponsored". Whitespace is squashed.
-  const shown = (el) => ((el.innerText != null ? el.innerText : el.textContent) || '').replace(/\s+/g, ' ').trim();
-  const raw = (el) => (el.textContent || '').trim();
+  // ---------------------------------------------------------------------------
+  // On-screen layer. Built to stay out of the way while you scroll:
+  //  - only NEW content is checked (each post once, as Instagram adds it), never the whole page;
+  //  - text is read with textContent, which is cheap. innerText, which forces Safari to
+  //    recalculate the layout, is only used for the rare label that looks split up;
+  //  - work runs in small time slices so scrolling never waits on it.
+  // ---------------------------------------------------------------------------
+
+  const squash = (t) => (t || '').replace(/\s+/g, ' ').trim();
+  const raw = (el) => squash(el.textContent);
 
   const AD_TEXT = /^(sponsored|ad|ads|paid partnership with meta)$/i;
   const SUGGESTION_TEXT =
@@ -294,10 +305,25 @@
   // Text on the banner/popup itself.
   const APP_PROMO_TEXT = /(get the (full )?(instagram )?(app|experience)|instagram is better on the app|see more (posts )?(in|on) the app|continue (in|on) the app|use the app|download (the )?instagram|open (in )?(the )?(instagram )?app)/i;
   const DISMISS_TEXT = /^(not now|close|cancel|no thanks|dismiss|maybe later|continue on web|stay on web|use (the )?(mobile )?web(site)?)$/i;
+  const APP_LINK_SEL =
+    'a[href*="apps.apple.com"], a[href*="itunes.apple.com"], a[href^="instagram://"], a[href^="itms-apps:"], a[href*="app.link"], a[href$="/download/"]';
 
-  function hide(el) {
+  // A label split up with hidden decoy letters ("Spo<hidden>q</hidden>nsored") only reads
+  // correctly with innerText. Only call it for short text that could be such a label.
+  const MAYBE_SPLIT = /^s\W*p.*d$|^s\W*u\W*g.*u$|^s\W*u\W*g.*s$/i;
+  function labelOf(el) {
+    const t = raw(el);
+    if (t.length > 40) return '';
+    if (!AD_TEXT.test(t) && !SUGGESTION_TEXT.test(t) && t.length >= 8 && MAYBE_SPLIT.test(t.replace(/\s/g, ''))) {
+      return squash(el.innerText);
+    }
+    return t;
+  }
+
+  function hide(el, reason) {
     if (el && el !== document.body && el !== document.documentElement && !el.hasAttribute('data-igc-hidden')) {
       el.setAttribute('data-igc-hidden', '');
+      if (reason) el.setAttribute('data-igc-reason', reason);
       removed++;
     }
   }
@@ -308,7 +334,6 @@
   function feedBlockOf(el) {
     const post = el.closest(POST_SEL);
     if (post) return post;
-    // Climb to the element that sits directly in the feed list next to real posts.
     const anyPost = document.querySelector(POST_SEL);
     if (anyPost) {
       const chain = new Set();
@@ -317,8 +342,7 @@
       while (cur.parentElement && !chain.has(cur.parentElement)) cur = cur.parentElement;
       if (cur.parentElement && cur !== document.body) return cur;
     }
-    // No posts on screen to compare with: climb until we reach a section with siblings,
-    // but never further than a reasonably sized block (so the whole page is never hidden).
+    // No posts to compare with: climb to a reasonably sized block, never the whole page.
     let cur = el;
     while (cur.parentElement && cur.parentElement !== document.body && cur.parentElement.tagName !== 'MAIN') {
       const parent = cur.parentElement;
@@ -328,98 +352,165 @@
     return cur;
   }
 
-  // Short pieces of text inside `root` (labels, buttons), deepest first.
-  function labels(root) {
-    const out = [];
-    for (const el of root.querySelectorAll('span, div, a, button, h2, h3, h4, [aria-label]')) {
-      const t = raw(el);
-      if (t.length > 60) continue;
-      const aria = el.getAttribute('aria-label') || '';
-      if (!t && !aria) continue;
-      out.push(el);
-    }
-    return out;
-  }
+  // Elements holding short pieces of text inside `root` (labels, buttons). Walks text nodes,
+  // which is far cheaper than looking at every element.
+  const SKIP_POSTS = {
+    acceptNode: (n) =>
+      n.nodeType === 1
+        ? n.matches(POST_SEL) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_SKIP
+        : NodeFilter.FILTER_ACCEPT,
+  };
 
-  function isFollowButton(el) {
-    const t = shown(el);
-    if (!/^follow$/i.test(t)) return false;
-    return el.tagName === 'BUTTON' || el.getAttribute('role') === 'button' || !!el.closest('button, [role="button"]');
+  function shortTextParents(root, fn, skipPosts) {
+    const walker = skipPosts
+      ? document.createTreeWalker(root, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT, SKIP_POSTS)
+      : document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    const seen = new Set();
+    for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+      const v = n.nodeValue;
+      if (!v || v.length > 60 || !v.trim()) continue;
+      // The label may be spread over sibling spans: also offer the parent and grandparent.
+      for (let el = n.parentElement, i = 0; el && i < 3; el = el.parentElement, i++) {
+        if (seen.has(el)) break;
+        seen.add(el);
+        if ((el.textContent || '').length > 60) break;
+        if (fn(el) === false) return;
+      }
+    }
   }
 
   let postsHaveDates = false;
 
-  function checkPost(art, home) {
+  function checkPost(art) {
     let reason = null;
-    for (const el of labels(art)) {
-      const t = shown(el);
-      const aria = el.getAttribute('aria-label') || '';
-      if (HIDE_ADS && (AD_TEXT.test(t) || AD_TEXT.test(aria))) reason = 'ad';
+    shortTextParents(art, (el) => {
+      const t = labelOf(el);
+      if (!t) return;
+      if (HIDE_ADS && AD_TEXT.test(t)) reason = 'ad';
       else if (HIDE_SUGGESTIONS && SUGGESTION_TEXT.test(t)) reason = 'suggested';
       // Instagram only shows a "Follow" button on posts from accounts you don't follow.
-      else if (home && ONLY_FOLLOWING_IN_FEED && isFollowButton(el)) reason = 'not-following';
-      if (reason) break;
+      else if (ONLY_FOLLOWING_IN_FEED && /^follow$/i.test(t) && (el.tagName === 'BUTTON' || el.closest('button, [role="button"]')))
+        reason = 'not-following';
+      if (reason) return false;
+    });
+    if (!reason && HIDE_ADS) {
+      const aria = art.querySelector('[aria-label="Sponsored" i], [aria-label="Ad" i]');
+      if (aria) reason = 'ad';
     }
-    // Ads have no post date. A loaded post on Home with media but no date is an ad.
-    // Only used when other posts on the page do show dates, so this can never empty your feed.
-    if (!reason && HIDE_ADS && home && postsHaveDates && !art.querySelector('time') && art.querySelector('img[src], video'))
+    // Ads have no post date. Only used when other posts on the page show dates, so this
+    // can never empty your feed.
+    if (!reason && HIDE_ADS && postsHaveDates && !art.querySelector('time') && art.querySelector('img[src], video'))
       reason = 'ad (no date)';
     return reason;
   }
 
-  function sweep() {
+  function dismissOrHideAppPrompt(el) {
+    if (el.closest('[data-igc-hidden]')) return;
+    const dialog = el.closest('[role="dialog"], [role="alertdialog"], dialog');
+    if (dialog) {
+      const dismiss = Array.from(dialog.querySelectorAll('button, [role="button"], a')).find(
+        (b) => b !== el && (DISMISS_TEXT.test(raw(b)) || /^(close|dismiss)$/i.test(b.getAttribute('aria-label') || '') || !!b.querySelector('svg[aria-label="Close"]'))
+      );
+      if (dismiss) return dismiss.click();
+      // Never hide a login form: just remove the app link inside it.
+      return hide(dialog.querySelector('input[type="password"]') ? el : dialog);
+    }
+    hide(bannerOf(el));
+  }
+
+  // Look at one newly added piece of the page.
+  function processRoot(root, home, inDMs) {
+    if (!root.isConnected || root.closest('[data-igc-hidden]')) return;
+
+    // Posts: the new post itself, posts inside it, or the post it was added into.
+    if (home) {
+      const posts = root.matches(POST_SEL) ? [root] : Array.from(root.querySelectorAll(POST_SEL));
+      const outer = root.parentElement && root.parentElement.closest(POST_SEL);
+      if (outer) posts.push(outer);
+      for (const art of posts) {
+        if (art.hasAttribute('data-igc-hidden')) continue;
+        const reason = checkPost(art);
+        if (reason) hide(art, reason);
+      }
+    }
+    if (inDMs) return;
+
+    // Suggestion blocks and "open in app" prompts. On Home, posts were fully checked above.
+    if (home && root.parentElement && root.parentElement.closest(POST_SEL)) return;
+    shortTextParents(root, (el) => {
+      if (el.closest('[data-igc-hidden]')) return;
+      const t = labelOf(el);
+      if (!t) return;
+      if (HIDE_SUGGESTIONS && SUGGESTION_TEXT.test(t)) {
+        for (const c of el.children) if (raw(c) === t) return; // act on the innermost element
+        hide(feedBlockOf(el), 'suggested');
+      } else if (HIDE_OPEN_APP && OPEN_APP_TEXT.test(t)) {
+        const btn = el.closest('button, a, [role="button"], [role="link"]');
+        if (btn) dismissOrHideAppPrompt(btn);
+      }
+    }, home);
+    if (HIDE_OPEN_APP) {
+      if (root.matches && root.matches(APP_LINK_SEL)) dismissOrHideAppPrompt(root);
+      root.querySelectorAll(APP_LINK_SEL).forEach(dismissOrHideAppPrompt);
+    }
+  }
+
+  // ---- Queue of newly added content, processed in small slices ----
+  const pending = new Set();
+  let flushTimer = 0;
+
+  function enqueue(node) {
+    if (!node) return;
+    const el = node.nodeType === 1 ? node : node.parentElement;
+    if (!el || el.id === 'igc-status' || el.id === 'igc-style') return;
+    pending.add(el);
+    if (!flushTimer) flushTimer = setTimeout(flush, 120);
+  }
+
+  function flush() {
+    flushTimer = 0;
     routeCheck();
     if (!document.body) return;
     const home = onHomeFeed();
     const inDMs = path().startsWith('/direct');
+    if (home) postsHaveDates = !!document.querySelector('article time, div[role="article"] time');
+    if (HIDE_OPEN_APP) document.querySelectorAll('meta[name="apple-itunes-app"]').forEach((m) => m.remove());
 
-    // Feed posts: hide ads, suggested posts, and (on Home) posts from accounts you don't follow.
-    if (home) {
-      postsHaveDates = !!document.querySelector('article time, div[role="article"] time');
-      document.querySelectorAll(POST_SEL).forEach((art) => {
-        if (art.hasAttribute('data-igc-hidden') || art.parentElement.closest('[data-igc-hidden]')) return;
-        const reason = checkPost(art, home);
-        if (reason) {
-          hide(art);
-          art.setAttribute('data-igc-reason', reason);
-        }
-      });
+    // Skip pieces that sit inside another queued piece: the outer one covers them.
+    const roots = Array.from(pending);
+    const rootSet = new Set(roots);
+    pending.clear();
+    const t0 = performance.now();
+    for (let i = 0; i < roots.length; i++) {
+      const r = roots[i];
+      let covered = false;
+      for (let p = r.parentElement; p; p = p.parentElement) if (rootSet.has(p)) { covered = true; break; }
+      if (!covered) {
+        try {
+          processRoot(r, home, inDMs);
+        } catch (e) {}
+      }
+      // Never hold up scrolling for long: continue in the next slice.
+      if (performance.now() - t0 > 8 && i < roots.length - 1) {
+        for (let j = i + 1; j < roots.length; j++) pending.add(roots[j]);
+        flushTimer = setTimeout(flush, 30);
+        return;
+      }
     }
-
-    // "Suggested for you" carousels and similar blocks, wherever they are (except your DMs).
-    if (!inDMs && (HIDE_SUGGESTIONS || HIDE_ADS)) {
-      document.querySelectorAll('span, h2, h3, h4, div').forEach((el) => {
-        if (el.closest('[data-igc-hidden]')) return;
-        const t = raw(el);
-        if (!t || t.length > 40) return;
-        const st = shown(el);
-        if ((HIDE_SUGGESTIONS && SUGGESTION_TEXT.test(st)) || (HIDE_ADS && home && AD_TEXT.test(st) && st.length > 2)) {
-          // Only act on the innermost element carrying the label.
-          for (const c of el.children) if (shown(c) === st) return;
-          hide(feedBlockOf(el));
-        }
-      });
-    }
-
-    if (HIDE_OPEN_APP && !inDMs) removeAppPrompts();
   }
 
-  // ---- "Open in app" / "Download now" banners and popups -----------------------------
+  // Kept for compatibility: a full check of the page (used at start and on page changes).
+  function sweep() {
+    enqueue(document.body);
+  }
+
+  // ---- "Open in app" banner shape ----
 
   // Instagram's own navigation (Home, Search, Messages, Notifications...). Never hide it.
   const NAV_SEL =
     'a[href="/"], a[href^="/direct"], a[href^="/explore"], a[href*="/accounts/activity"], a[href="/reels/"], ' +
     'svg[aria-label="Home"], svg[aria-label="Messenger"], svg[aria-label="Direct"], svg[aria-label="Notifications"], ' +
     'svg[aria-label="New post"], svg[aria-label="Search"], svg[aria-label="Activity Feed"]';
-
-  function isAppButton(el) {
-    const t = raw(el);
-    if (t.length > 40 && !el.getAttribute('aria-label')) return false;
-    const st = shown(el) || el.getAttribute('aria-label') || '';
-    if (OPEN_APP_TEXT.test(st)) return true;
-    const href = el.getAttribute('href') || '';
-    return /apps\.apple\.com|itunes\.apple\.com|^instagram:\/\/|^itms-apps:|app\.link|\/download\/?(\?|$)/i.test(href);
-  }
 
   // The whole banner around an "Open app" button: the fixed/sticky bar, or the slim
   // full-width strip, that holds it. Never Instagram's own nav bar.
@@ -428,36 +519,15 @@
     let best = btn;
     for (let cur = btn.parentElement, i = 0; cur && cur !== document.body && i < 8; cur = cur.parentElement, i++) {
       if (cur.tagName === 'MAIN' || cur.tagName === 'ARTICLE') break;
-      if (cur.querySelector(NAV_SEL)) break; // reached the nav bar: hide only what's inside it
+      if (cur.querySelector(NAV_SEL)) break;
       const r = cur.getBoundingClientRect();
-      if (r.height > 200) break; // bigger than any banner: stop
+      if (r.height > 200) break;
       best = cur;
       const pos = getComputedStyle(cur).position;
-      if (pos === 'fixed' || pos === 'sticky') return cur; // the banner bar itself
-      if (r.width >= vw * 0.9 && r.height >= 30 && APP_PROMO_TEXT.test(shown(cur) + ' ' + raw(cur))) return cur;
+      if (pos === 'fixed' || pos === 'sticky') return cur;
+      if (r.width >= vw * 0.9 && r.height >= 30 && APP_PROMO_TEXT.test(raw(cur))) return cur;
     }
     return best;
-  }
-
-  function removeAppPrompts() {
-    document.querySelectorAll('meta[name="apple-itunes-app"]').forEach((m) => m.remove());
-    document.querySelectorAll('button, a, [role="button"], [role="link"]').forEach((el) => {
-      if (el.closest('[data-igc-hidden]') || !isAppButton(el)) return;
-      // A popup asking you to use the app: tap its "Not now" / close button.
-      const dialog = el.closest('[role="dialog"], [role="alertdialog"], dialog');
-      if (dialog) {
-        const dismiss = Array.from(dialog.querySelectorAll('button, [role="button"], a')).find(
-          (b) => b !== el && (DISMISS_TEXT.test(shown(b)) || /^(close|dismiss)$/i.test(b.getAttribute('aria-label') || '') || !!b.querySelector('svg[aria-label="Close"]'))
-        );
-        if (dismiss) {
-          dismiss.click();
-          return;
-        }
-        // Never hide a login form: just remove the app link inside it.
-        return hide(dialog.querySelector('input[type="password"]') ? el : dialog);
-      }
-      hide(bannerOf(el));
-    });
   }
 
   function showStatus() {
@@ -489,18 +559,22 @@
     injectCSS();
     showStatus();
     sweep();
-    let queued = false;
-    new MutationObserver(() => {
-      if (queued) return;
-      queued = true;
-      setTimeout(() => {
-        queued = false;
-        sweep();
-      }, 100);
-    }).observe(document.documentElement, { childList: true, subtree: true, characterData: true });
+    // Only look at what Instagram adds, as it adds it.
+    new MutationObserver((muts) => {
+      for (const m of muts) {
+        if (m.type === 'characterData') enqueue(m.target);
+        else for (const n of m.addedNodes) enqueue(n);
+      }
+    }).observe(document.body || document.documentElement, { childList: true, subtree: true, characterData: true });
+    // Page changes inside the app (Home -> profile -> Home): check the page once more.
+    let lastPath = path();
     setInterval(() => {
       injectCSS();
-      sweep();
+      routeCheck();
+      if (path() !== lastPath) {
+        lastPath = path();
+        sweep();
+      }
     }, 1000);
   }
 
